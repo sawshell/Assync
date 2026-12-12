@@ -34,7 +34,7 @@ class AsyncCrawlerTests(unittest.IsolatedAsyncioTestCase):
         self.server = TestServer(app)
         await self.server.start_server()
         self.addAsyncCleanup(self.server.close)
-        self.crawler = AsyncCrawler(max_concurrent=2)
+        self.crawler = AsyncCrawler(max_concurrent=2, respect_robots=False, requests_per_second=1000, max_retries=0)
         self.addAsyncCleanup(self.crawler.close)
 
     def url(self, path: str) -> str:
@@ -90,7 +90,7 @@ class AsyncCrawlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"{url} failed: ClientConnectorError", logs.output[0])
 
     async def test_read_timeout_does_not_stop_batch(self) -> None:
-        crawler = ShortTimeoutCrawler()
+        crawler = ShortTimeoutCrawler(respect_robots=False, requests_per_second=1000, max_retries=0)
         self.addAsyncCleanup(crawler.close)
         slow, ok = self.url("/slow/timeout"), self.url("/ok")
         with self.assertLogs("src.async_crawler", level="WARNING") as logs:

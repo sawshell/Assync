@@ -37,7 +37,7 @@ async def main() -> None:
 
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
-    crawler = AsyncCrawler(max_concurrent=3)
+    crawler = AsyncCrawler(max_concurrent=3, respect_robots=False, requests_per_second=1000)
     try:
         await web.TCPSite(runner, "127.0.0.1", 0).start()
         host, port = runner.addresses[0]

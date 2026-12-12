@@ -1,7 +1,10 @@
 import asyncio
+import json
 import logging
+from pathlib import Path
 from time import perf_counter
 
+import aiofiles
 from aiohttp import web
 
 from src.async_crawler import AsyncCrawler
@@ -33,7 +36,8 @@ async def main() -> None:
         times = []
         for concurrent in (False, True):
             # Для каждого замера создаём новый клиент, чтобы не брать соединения из прошлого запуска.
-            crawler = AsyncCrawler(max_concurrent=5)
+            # В первом задании измеряем только время ожидания ответов учебного сервера.
+            crawler = AsyncCrawler(max_concurrent=5, respect_robots=False, requests_per_second=1000)
             mode = "Concurrent" if concurrent else "Sequential"
             logging.info("%s downloads", mode)
             try:
@@ -53,6 +57,89 @@ async def main() -> None:
 
         logging.info("Speedup: %.2fx", times[0] / times[1])
     finally:
+        await runner.cleanup()
+
+
+async def crawl_demo() -> None:
+    """Начинает с главной страницы учебного сайта и сохраняет результаты обхода в файл."""
+    pages = {
+        "/": '<title>Библиотека</title><a href="/books">Книги</a>'
+             '<a href="/news">Новости</a><a href="/missing">Архив</a>'
+             '<a href="/private">Личный кабинет</a><a href="https://example.org/">Другой сайт</a>',
+        "/books": '<title>Книги</title><a href="/python">Учебник Python</a>',
+        "/news": '<title>Новости</title><a href="/python#intro">Новинка</a><a href="/">Главная</a>',
+        "/python": '<title>Учебник Python</title><p>Введение</p><a href="/chapter">Первая глава</a>',
+        "/chapter": '<title>Первая глава</title>',
+        "/private": '<title>Личный кабинет</title>',
+    }
+
+    async def library(request: web.Request) -> web.Response:
+        """Отвечает с небольшой задержкой, чтобы было видно, как меняется очередь."""
+        await asyncio.sleep(0.25)
+        if request.path not in pages:
+            raise web.HTTPNotFound()
+        return web.Response(text=pages[request.path], content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", library)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    crawler = AsyncCrawler(max_concurrent=3, max_per_domain=2, max_depth=2,
+                           respect_robots=False, requests_per_second=1000)
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        host, port = runner.addresses[0]
+        results = await crawler.crawl([f"http://{host}:{port}/"], exclude_patterns=[r"/private"])
+        report = {
+            "stats": crawler.get_stats(), "depths": crawler.depths,
+            "visited_urls": sorted(crawler.visited_urls), "failed_urls": crawler.failed_urls,
+            "processed_urls": results,
+        }
+        path = Path("reports/day3/crawl.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        async with aiofiles.open(path, "w", encoding="utf-8") as output:
+            await output.write(json.dumps(report, ensure_ascii=False, indent=2))
+        print(f"Результаты обхода: {path}")
+    finally:
+        await crawler.close()
+        await runner.cleanup()
+
+
+async def politeness_demo() -> None:
+    """Показывает, какие страницы бот пропустил и какие запросы действительно дошли до сайта."""
+    received = []
+
+    async def site(request: web.Request) -> web.Response:
+        """Просит бота делать паузы и открывает для него только одну страницу личного кабинета."""
+        received.append(request.path)
+        if request.path == "/robots.txt":
+            return web.Response(text=(
+                "User-agent: MyBot\nDisallow: /private/\nAllow: /private/help\nCrawl-delay: 0.6\n"
+            ))
+        if request.path == "/":
+            return web.Response(content_type="text/html", text=(
+                '<a href="/books">Книги</a><a href="/private/profile">Профиль</a>'
+                '<a href="/private/help">Справка</a>'
+            ))
+        return web.Response(text="Страница библиотеки", content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", site)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    crawler = AsyncCrawler(max_concurrent=5, requests_per_second=2, respect_robots=True,
+                           min_delay=0.5, jitter=0.05, user_agent="MyBot/1.0")
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        host, port = runner.addresses[0]
+        await crawler.crawl([f"http://{host}:{port}/"])
+        stats = crawler.get_stats()
+        print("Сервер получил:", ", ".join(received))
+        print("Пропустили по правилам сайта:", ", ".join(sorted(crawler.blocked_urls)))
+        print(f"Запросов за последнюю секунду: {stats['requests_per_second']}. "
+              f"Средняя пауза: {stats['average_delay']:.3f} с. Запретов: {stats['blocked']}.")
+    finally:
+        await crawler.close()
         await runner.cleanup()
 
 
