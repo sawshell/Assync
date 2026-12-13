@@ -1,0 +1,13 @@
+{
+  "start_urls": ["https://example.com/"],
+  "max_concurrent": 5,
+  "max_per_domain": 2,
+  "max_pages": 100,
+  "max_depth": 2,
+  "rate_limit": 1.0,
+  "respect_robots": true,
+  "same_domain_only": true,
+  "include_patterns": [],
+  "exclude_patterns": ["/private/"],
+  "output": "reports/day7/pages.jsonl"
+}

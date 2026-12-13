@@ -1,13 +1,18 @@
 import asyncio
+import csv
 import json
 import logging
+from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 
 import aiofiles
+import aiosqlite
 from aiohttp import web
 
-from src.async_crawler import AsyncCrawler
+from src.async_crawler import AsyncCrawler, RetryStrategy
+from src.storage import FIELDS, CSVStorage, JSONStorage, SQLiteStorage
 
 
 async def page(request: web.Request) -> web.Response:
@@ -141,6 +146,110 @@ async def politeness_demo() -> None:
     finally:
         await crawler.close()
         await runner.cleanup()
+
+
+async def retry_demo() -> None:
+    """Сравнивает, сколько раз клиент обратился к каждой странице и какие ошибки удалось пережить."""
+    hits = Counter()
+    responses = {"/busy": [503, 503], "/rate": [429], "/broken": [500, 500],
+                 "/gone": [404], "/private": [403], "/login": [401], "/slow": []}
+
+    async def site(request: web.Request) -> web.Response:
+        """Сначала выдаёт запланированные ошибки, а после них возвращает обычную страницу."""
+        path = request.path
+        hits[path] += 1
+        if path == "/robots.txt":
+            return web.Response(text="User-agent: *\nAllow: /\n")
+        if path == "/":
+            links = ''.join(f'<a href="{address}">{address}</a>' for address in responses)
+            return web.Response(text=links, content_type="text/html")
+        if path == "/slow" and hits[path] == 1:
+            await asyncio.sleep(0.35)
+        if hits[path] <= len(responses[path]):
+            return web.Response(status=responses[path][hits[path] - 1])
+        return web.Response(text="Страница открылась", content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", site)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    strategy = RetryStrategy(max_retries=3, backoff_base=0.1)
+    crawler = AsyncCrawler(retry_strategy=strategy, read_timeout=0.15, total_timeout=2,
+                           requests_per_second=30, max_concurrent=3)
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        host, port = runner.addresses[0]
+        pages = await crawler.crawl([f"http://{host}:{port}/"])
+        report = {"stats": crawler.get_stats(), "attempts_by_path": dict(hits),
+                  "errors": strategy.history, "failed_urls": crawler.failed_urls,
+                  "processed_urls": sorted(pages)}
+        path = Path("reports/day5/errors.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        async with aiofiles.open(path, "w", encoding="utf-8") as output:
+            await output.write(json.dumps(report, ensure_ascii=False, indent=2))
+        print("Запросы к серверу:", dict(hits))
+        print("Ошибки по типам:", report["stats"]["errors_by_type"])
+        print(f"Успешных повторов: {report['stats']['successful_retries']}. "
+              f"Среднее время повтора: {report['stats']['average_retry_time']:.3f} с.")
+        print(f"Отчёт об ошибках: {path}")
+    finally:
+        await crawler.close()
+        await runner.cleanup()
+
+
+async def read_saved_pages(folder: Path) -> dict:
+    """Открывает три готовых файла и возвращает записи в одинаковом виде для сравнения."""
+    def read_files():
+        """Читает небольшую учебную выгрузку. На время чтения другие задачи могут продолжать работу."""
+        with (folder / 'pages.json').open(encoding='utf-8') as source:
+            pages = json.load(source)
+        with (folder / 'pages.csv').open(encoding='utf-8-sig', newline='') as source:
+            return pages, list(csv.DictReader(source))
+
+    pages, csv_rows = await asyncio.to_thread(read_files)
+    async with aiosqlite.connect(folder / 'pages.db') as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(f"SELECT {', '.join(FIELDS)} FROM pages") as cursor:
+            db_rows = [dict(row) async for row in cursor]
+    # В ячейках таблицы ссылки и описание хранятся как текст. Вернём им прежний вид.
+    for row in csv_rows + db_rows:
+        row['links'] = json.loads(row['links'])
+        row['metadata'] = json.loads(row['metadata'])
+        row['status_code'] = int(row['status_code'])
+    return {'JSON': pages, 'CSV': csv_rows, 'SQLite': db_rows}
+
+
+async def storage_demo() -> None:
+    """Один раз обходит каталог из Дня 2 и проверяет, что все три копии совпадают с оригиналом."""
+    from src.parser_demo import PAGES, page as catalog_page
+
+    folder = Path('reports/day6') / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    stores = [JSONStorage(folder / 'pages.json'), CSVStorage(folder / 'pages.csv', encoding='utf-8-sig'),
+              SQLiteStorage(folder / 'pages.db')]
+    app = web.Application()
+    for path in PAGES:
+        app.router.add_get(path, catalog_page)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    crawler = AsyncCrawler(storage=stores, requests_per_second=20)
+    try:
+        await web.TCPSite(runner, '127.0.0.1', 0).start()
+        host, port = runner.addresses[0]
+        pages = await crawler.crawl([f'http://{host}:{port}/catalog/'])
+    finally:
+        await crawler.close()
+        await runner.cleanup()
+    print(f'Папка с результатами: {folder}')
+    print('Записано:', dict(crawler.saved_counts))
+    if crawler.storage_errors or not pages:
+        print('Не удалось получить полную выгрузку:', crawler.storage_errors)
+        return
+    expected = [{field: pages[url][field] for field in FIELDS} for url in sorted(pages)]
+    for name, rows in (await read_saved_pages(folder)).items():
+        if sorted(rows, key=lambda row: row['url']) != expected:
+            raise ValueError(f'Данные в {name} отличаются от загруженных страниц')
+        print(f'{name}: прочитано {len(rows)}, все поля совпадают. Заголовки:',
+              ', '.join(row['title'] for row in rows))
 
 
 if __name__ == "__main__":

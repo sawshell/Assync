@@ -4,7 +4,15 @@ import logging
 import math
 import random
 import re
-from collections import deque
+import sqlite3
+from collections import Counter, deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from html import escape
+from pathlib import Path
+from xml.etree import ElementTree
+import json
 from contextlib import asynccontextmanager
 from time import perf_counter
 from urllib.parse import urldefrag, urljoin, urlsplit
@@ -13,6 +21,8 @@ import aiohttp
 from bs4 import BeautifulSoup, ParserRejectedMarkup
 from protego import Protego
 from yarl import URL
+
+from src.storage import FIELDS, CSVStorage, DataStorage, JSONStorage, SQLiteStorage
 
 
 # Этот логгер сообщает о начале загрузки, её результате и ошибках.
@@ -159,6 +169,17 @@ class RateLimiter:
                 "total_requests": self._count}
 
 
+@dataclass(frozen=True)
+class Download:
+    """Хранит текст и сведения о том же ответе, чтобы не запрашивать страницу второй раз."""
+
+    text: str
+    url: str
+    status: int
+    content_type: str
+    crawled_at: datetime
+
+
 class RobotsParser:
     """Читает правила сайта один раз и запоминает, какие страницы можно посещать."""
 
@@ -178,7 +199,8 @@ class RobotsParser:
             if origin not in self._cache:
                 try:
                     if self._download is not None:
-                        text, _ = await self._download(address, crawl_delay=0)
+                        response = await self._download(address, crawl_delay=0)
+                        text = response.text
                     else:
                         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                             async with session.get(address, allow_redirects=False) as response:
@@ -209,6 +231,147 @@ class RobotsBlocked(aiohttp.ClientError):
     """Сайт запретил посещение страницы. Повторять такой запрос не нужно."""
 
 
+class TransientError(Exception):
+    """Сервер занят или не успел ответить. Чуть позже запрос может пройти."""
+
+
+class NetworkError(Exception):
+    """Не удалось связаться с сайтом или связь оборвалась во время загрузки."""
+
+
+class PermanentError(Exception):
+    """Пауза не поможет: например, у нас нет доступа к странице."""
+
+
+class ParseError(Exception):
+    """Ответ пришёл, но прочитать его целиком не удалось."""
+
+
+class RetryStrategy:
+    """Решает, стоит ли пробовать ещё раз, и ведёт историю неудачных попыток."""
+
+    def __init__(self, max_retries: int = 3, backoff_factor: float = 2.0,
+                 retry_on: list | None = None, *, backoff_base: float = 0.5,
+                 retry_limits: dict | None = None, backoff_by_type: dict | None = None):
+        """Первый запрос не считается повтором. При трёх повторах возможны четыре попытки."""
+        self.max_retries = max_retries
+        self.backoff_factor = backoff_factor
+        self.retry_on = {TransientError, NetworkError} if retry_on is None else set(retry_on)
+        self.limits = {TransientError: max_retries, NetworkError: min(2, max_retries)}
+        self.limits.update(retry_limits or {})
+        self.delays = {TransientError: backoff_base, NetworkError: backoff_base * 2}
+        self.delays.update(backoff_by_type or {})
+        if any(not isinstance(n, int) or n < 0 for n in (max_retries, *self.limits.values())):
+            raise ValueError("Число повторов должно быть целым и неотрицательным")
+        if not math.isfinite(backoff_factor) or backoff_factor < 1:
+            raise ValueError("Множитель задержки должен быть не меньше единицы")
+        if any(not math.isfinite(n) or n < 0 for n in self.delays.values()):
+            raise ValueError("Пауза не может быть отрицательной или бесконечной")
+        self.history: list[dict] = []
+        self._counts = Counter()
+        self._permanent: set[str] = set()
+        self._successes = self._retries = 0
+        self._retry_time = 0.0
+
+    @staticmethod
+    def classify(error: Exception):
+        """Определяет причину сбоя. Таймаут проверяем первым: он бывает и ошибкой соединения."""
+        if isinstance(error, (TransientError, asyncio.TimeoutError)):
+            return TransientError
+        if isinstance(error, aiohttp.ClientResponseError):
+            if error.status in (408, 429, 500, 502, 503, 504):
+                return TransientError
+            return PermanentError
+        if isinstance(error, (ParseError, UnicodeError, ParserRejectedMarkup)):
+            return ParseError
+        if isinstance(error, (PermanentError, aiohttp.ClientSSLError, aiohttp.InvalidURL)):
+            return PermanentError
+        if isinstance(error, (NetworkError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, OSError)):
+            return NetworkError
+        return None
+
+    @staticmethod
+    def _retry_after(error: Exception) -> float:
+        """Сайт может назвать число секунд или точное время, когда снова примет запрос."""
+        value = (getattr(error, "headers", None) or {}).get("Retry-After", "").strip()
+        if not value:
+            return 0.0
+        if value.isdecimal():
+            return float(value)
+        try:
+            return (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return 0.0
+
+    def record(self, url, kind, error, attempt=1, delay=None):
+        """Запоминает каждую ошибку, даже если позже страницу удалось открыть."""
+        self._counts[kind.__name__] += 1
+        if kind is PermanentError:
+            self._permanent.add(url)
+        self.history.append({"url": url, "type": kind.__name__, "attempt": attempt,
+                             "status": getattr(error, "status", None), "delay": delay,
+                             "error": str(error) or type(error).__name__})
+        outcome = "без повтора" if delay is None else f"повтор через {delay:.3f} с"
+        logger.warning("%s: %s, попытка %d, %s", url, kind.__name__, attempt, outcome)
+
+    def get_stats(self) -> dict:
+        """Считает отдельно ошибки, сделанные повторы и страницы, которые удалось спасти."""
+        return {"errors_by_type": dict(self._counts), "total_errors": len(self.history),
+                "retries": self._retries, "successful_retries": self._successes,
+                "average_retry_time": self._retry_time / self._retries if self._retries else 0.0,
+                "permanent_urls": sorted(self._permanent)}
+
+    async def execute_with_retry(self, coro, *args, **kwargs):
+        """Заново вызывает переданную функцию, а не пытается снова запустить уже завершённую задачу."""
+        # У клиента уже есть повторы. Передаём ему наши настройки вместо второго цикла попыток.
+        if getattr(coro, "__func__", None) is AsyncCrawler.fetch_url:
+            return await coro(*args, **kwargs, retry_strategy=self)
+        url = str(kwargs.get("url", args[0] if args else getattr(coro, "__name__", "задача")))
+        return await self.run(url, lambda attempt: coro(*args, **kwargs))
+
+    async def run(self, url, operation):
+        """Передаёт номер попытки загрузчику, чтобы он мог дать медленному сайту больше времени."""
+        used = Counter()
+        retry_started = None
+        for attempt in range(1, self.max_retries + 2):
+            try:
+                try:
+                    result = await operation(attempt)
+                finally:
+                    if retry_started is not None:
+                        self._retry_time += perf_counter() - retry_started
+                        self._retries += 1
+            except Exception as error:
+                status = getattr(error, "status", None)
+                if isinstance(error, aiohttp.ClientResponseError):
+                    if 300 <= status < 400 or (status in (404, 410) and urlsplit(url).path == '/robots.txt'):
+                        raise
+                kind = self.classify(error)
+                if kind is None:
+                    raise
+                limit = self.limits.get(kind, 0)
+                if status == 500:
+                    limit = min(limit, 1)
+                if (kind not in (TransientError, NetworkError) or kind not in self.retry_on
+                        or used[kind] >= limit or attempt > self.max_retries):
+                    self.record(url, kind, error, attempt)
+                    logger.warning("Не удалось загрузить %s. Число попыток: %d", url, attempt)
+                    raise
+                delay = self.delays[kind] * self.backoff_factor ** used[kind]
+                if status == 429:
+                    delay *= 2
+                delay = max(delay, self._retry_after(error))
+                used[kind] += 1
+                self.record(url, kind, error, attempt, delay)
+                retry_started = perf_counter()
+                await asyncio.sleep(delay)
+            else:
+                if attempt > 1:
+                    self._successes += 1
+                logger.info("Успех: %s, попытка %d", url, attempt)
+                return result
+
+
 class AsyncCrawler:
     """Загружает несколько страниц с помощью одной HTTP-сессии."""
 
@@ -219,15 +382,33 @@ class AsyncCrawler:
                  max_depth: int = 2, requests_per_second: float = 1.0, per_domain: bool = True,
                  respect_robots: bool = True, min_delay: float = 0, jitter: float = 0,
                  user_agent: str = "StudyCrawler/1.0", max_retries: int = 2,
-                 backoff_base: float = 0.5) -> None:
+                 backoff_base: float = 0.5, retry_strategy: RetryStrategy | None = None,
+                 connect_timeout: float | None = None, read_timeout: float | None = None,
+                 total_timeout: float | None = None, timeout_factor: float = 1.5,
+                 storage: DataStorage | list[DataStorage] | None = None,
+                 storage_retries: int = 2) -> None:
         """Задаёт глубину обхода, число одновременных загрузок и паузы между ними."""
         if max_retries < 0 or not math.isfinite(backoff_base) or backoff_base < 0:
             raise ValueError("Проверьте число повторов и начальную задержку")
         if not user_agent.strip() or '\r' in user_agent or '\n' in user_agent:
             raise ValueError("Укажите имя бота в одну строку")
         self.user_agent = user_agent
-        self.max_retries = max_retries
-        self.backoff_base = backoff_base
+        if not isinstance(storage_retries, int) or storage_retries < 0:
+            raise ValueError("Число повторов записи должно быть целым и неотрицательным")
+        self.storage = storage
+        self._stores = list(storage) if isinstance(storage, list) else ([] if storage is None else [storage])
+        self.storage_retries = storage_retries
+        self.retry_strategy = retry_strategy or RetryStrategy(max_retries, backoff_base=backoff_base)
+        self.timeout_factor = timeout_factor
+        self._timeouts = {
+            "connect": self.TIMEOUT.connect if connect_timeout is None else connect_timeout,
+            "sock_read": self.TIMEOUT.sock_read if read_timeout is None else read_timeout,
+            "total": self.TIMEOUT.total if total_timeout is None else total_timeout,
+        }
+        if timeout_factor < 1 or not math.isfinite(timeout_factor) or any(
+            t is not None and (not math.isfinite(t) or t <= 0) for t in self._timeouts.values()
+        ):
+            raise ValueError("Таймауты должны быть положительными, а множитель не меньше 1")
         self.respect_robots = respect_robots
         self.rate_limiter = RateLimiter(requests_per_second, per_domain, min_delay=min_delay, jitter=jitter)
         self.robots = RobotsParser(self._request)
@@ -243,21 +424,50 @@ class AsyncCrawler:
         # До первого запроса сессии ещё нет.
         self._session: aiohttp.ClientSession | None = None
 
-    async def fetch_url(self, url: str) -> str:
+    async def fetch_url(self, url: str, *, retry_strategy: RetryStrategy | None = None) -> str:
         """Возвращает текст страницы. При ошибке пишет в лог и передаёт исключение дальше."""
-        text, _ = await self._download(url)
-        return text
+        response = await self._download(url, retry_strategy=retry_strategy)
+        return response.text
 
     async def fetch_and_parse(self, url: str, *, follow_redirects: bool = True) -> dict:
         """Загружает страницу и собирает из неё текст, ссылки и другие данные."""
-        html, final_url = await self._download(url, follow_redirects=follow_redirects)
+        response = await self._download(url, follow_redirects=follow_redirects)
         # После перенаправления ссылки считаем от нового адреса. В результате
         # оставляем исходный, чтобы было видно, какую страницу запросили.
-        data = await HTMLParser().parse_html(html, final_url)
-        data["url"] = url
+        try:
+            data = await HTMLParser().parse_html(response.text, response.url)
+        except (ParseError, ParserRejectedMarkup, UnicodeError) as error:
+            self.retry_strategy.record(url, ParseError, error)
+            raise ParseError(str(error)) from error
+        for message in data.get("parse_errors", []):
+            self.retry_strategy.record(url, ParseError, ParseError(message))
+        data.update(url=url, status_code=response.status, content_type=response.content_type,
+                    crawled_at=response.crawled_at.isoformat())
+        if self._stores:
+            record = {key: data[key] for key in FIELDS}
+            record['crawled_at'] = response.crawled_at
+            await asyncio.gather(*(self._save(store, record) for store in self._stores))
         return data
 
-    async def _download(self, url: str, *, follow_redirects: bool = True) -> tuple[str, str]:
+    async def _save(self, store: DataStorage, record: dict) -> None:
+        """Если запись не удалась, повторяет её только в этом хранилище. Страницу заново не скачивает."""
+        name = type(store).__name__
+        for attempt in range(self.storage_retries + 1):
+            try:
+                await store.save(record)
+            except Exception as error:
+                logger.warning("Не удалось записать %s в %s. Попытка %d: %s",
+                               record['url'], name, attempt + 1, error)
+                if attempt < self.storage_retries and isinstance(error, (OSError, sqlite3.OperationalError)):
+                    await asyncio.sleep(0.1 * 2 ** attempt)
+                    continue
+                self.storage_errors.append({"url": record['url'], "storage": name, "error": str(error)})
+            else:
+                self.saved_counts[name] += 1
+            return
+
+    async def _download(self, url: str, *, follow_redirects: bool = True,
+                        retry_strategy: RetryStrategy | None = None) -> Download:
         """Проверяет каждый новый адрес, даже если на него отправил сам сервер."""
         for _ in range(11):
             try:
@@ -276,7 +486,7 @@ class AsyncCrawler:
                     raise RobotsBlocked(f"robots.txt: {url}")
                 delay = self.robots.get_crawl_delay(self.user_agent, url=url)
             try:
-                return await self._request(url, crawl_delay=delay)
+                return await self._request(url, crawl_delay=delay, retry_strategy=retry_strategy)
             except aiohttp.ClientResponseError as error:
                 if not follow_redirects or error.status not in (301, 302, 303, 307, 308):
                     raise
@@ -285,28 +495,19 @@ class AsyncCrawler:
                 url = urljoin(url, error.headers["Location"])
         raise aiohttp.ClientError("Слишком много перенаправлений")
 
-    async def _request(self, url: str, *, crawl_delay: float) -> tuple[str, str]:
-        """При временном сбое ждёт перед повтором. Каждая следующая пауза вдвое длиннее."""
-        attempt = 0
-        while True:
-            try:
-                return await self._attempt(url, crawl_delay)
-            except aiohttp.ClientResponseError as error:
-                if error.status not in (408, 429, 500, 502, 503, 504) or attempt == self.max_retries:
-                    raise
-                retry_after = (error.headers or {}).get("Retry-After", "")
-            except (asyncio.TimeoutError, aiohttp.ClientConnectionError):
-                if attempt == self.max_retries:
-                    raise
-                retry_after = ""
-            pause = self.backoff_base * 2 ** attempt
-            if retry_after.isdecimal():
-                pause = max(pause, int(retry_after))
-            logger.warning("Повторим запрос %s через %.2f с", url, pause)
-            attempt += 1
-            await asyncio.sleep(pause)
+    async def _request(self, url: str, *, crawl_delay: float,
+                       retry_strategy: RetryStrategy | None = None) -> Download:
+        """Между попытками не занимаем место для загрузки: оно пригодится другим страницам."""
+        strategy = retry_strategy or self.retry_strategy
+        return await strategy.run(url, lambda attempt: self._attempt(url, crawl_delay, attempt))
 
-    async def _attempt(self, url: str, crawl_delay: float) -> tuple[str, str]:
+    def _timeout(self, attempt: int) -> aiohttp.ClientTimeout:
+        """Увеличивает время ожидания только для текущей страницы, не меняя настройки остальных."""
+        factor = self.timeout_factor ** (attempt - 1)
+        return aiohttp.ClientTimeout(**{key: value * factor if value is not None else None
+                                        for key, value in self._timeouts.items()})
+
+    async def _attempt(self, url: str, crawl_delay: float, attempt: int) -> Download:
         """Отправляет один запрос, когда есть свободное место и прошла нужная пауза."""
         # Если все места заняты, запрос ждёт, а другие задачи продолжают работать.
         # При выходе из async with место освобождается, даже если произошла ошибка.
@@ -317,10 +518,10 @@ class AsyncCrawler:
                 self._session = aiohttp.ClientSession(timeout=self.TIMEOUT, headers={"User-Agent": self.user_agent})
 
             await self.rate_limiter.acquire(urlsplit(url).hostname, crawl_delay=crawl_delay)
-            logger.info("GET %s started", url)
+            logger.info("GET %s started (попытка %d)", url, attempt)
             try:
                 # async with освобождает ответ даже при ошибке чтения.
-                async with self._session.get(url, allow_redirects=False) as response:
+                async with self._session.get(url, allow_redirects=False, timeout=self._timeout(attempt)) as response:
                     if 300 <= response.status < 400:
                         raise aiohttp.ClientResponseError(
                             response.request_info, response.history, status=response.status,
@@ -330,7 +531,8 @@ class AsyncCrawler:
                     response.raise_for_status()
                     text = await response.text()
                     logger.info("GET %s completed: HTTP %s", url, response.status)
-                    return text, str(response.url)
+                    return Download(text, str(response.url), response.status, response.content_type,
+                                    datetime.now(timezone.utc))
             except aiohttp.ClientResponseError as error:
                 if 300 <= error.status < 400:
                     logger.info("Перенаправление с %s (HTTP %s)", url, error.status)
@@ -368,6 +570,8 @@ class AsyncCrawler:
         self.failed_urls = self.queue.failed_urls
         self.blocked_urls: set[str] = set()
         self.processed_urls: dict[str, dict] = {}
+        self.saved_counts = Counter()
+        self.storage_errors: list[dict] = []
         self.depths: dict[str, int] = {}
         self._started = perf_counter()
         self._finished: float | None = None
@@ -379,7 +583,10 @@ class AsyncCrawler:
         stats["pages_per_second"] = stats["processed"] / elapsed if elapsed else 0.0
         stats["requests"] = self.semaphores.active_tasks
         stats.update(self.rate_limiter.get_stats())
+        stats.update(self.retry_strategy.get_stats())
         stats["blocked"] = len(self.blocked_urls)
+        stats["saved"] = dict(self.saved_counts)
+        stats["storage_errors"] = len(self.storage_errors)
         return stats
 
     def _progress(self) -> None:
@@ -425,7 +632,7 @@ class AsyncCrawler:
                     page = await self.fetch_and_parse(url, follow_redirects=False)
                 except RobotsBlocked:
                     self.queue.mark_blocked(url)
-                except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError, ValueError) as error:
+                except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError, ValueError, ParseError) as error:
                     self.queue.mark_failed(url, f"{type(error).__name__}: {error}")
                 else:
                     self.processed_urls[url] = page
@@ -453,9 +660,242 @@ class AsyncCrawler:
             return self.processed_urls
 
     async def close(self) -> None:
-        """Закрывает сессию и её соединения после завершения загрузок."""
-        if self._session is not None:
-            await self._session.close()
+        """Закрывает соединения и файлы, даже если одно из хранилищ сообщило об ошибке."""
+        try:
+            if self._session is not None:
+                await self._session.close()
+        finally:
+            for store in self._stores:
+                try:
+                    await store.close()
+                except Exception as error:
+                    logger.error("Ошибка при закрытии %s: %s", type(store).__name__, error)
+                    self.storage_errors.append({"storage": type(store).__name__, "error": str(error)})
+
+
+class SitemapParser:
+    """Собирает адреса страниц из карты сайта и всех карт, на которые она ссылается."""
+
+    def __init__(self, client=None, *, same_domain_only=True):
+        """При обходе пользуется тем же клиентом, чтобы соблюдать паузы и правила сайта."""
+        self.client = client
+        self.same_domain_only = same_domain_only
+        self.errors = {}
+
+    @staticmethod
+    def _parse(xml):
+        """В обычной карте loc указывает на страницу, а в индексе на другую карту."""
+        if '<!DOCTYPE' in xml:
+            raise ValueError('Карта не должна содержать DOCTYPE')
+        root = ElementTree.fromstring(xml)
+        kind = root.tag.split('}')[-1]
+        if kind not in ('urlset', 'sitemapindex'):
+            raise ValueError('Ожидалась карта сайта или индекс карт')
+        index = kind == 'sitemapindex'
+        tag = 'sitemap' if index else 'url'
+        return index, [node.text.strip() for node in root.findall('{*}' + tag + '/{*}loc') if node.text]
+
+    async def fetch_sitemap(self, sitemap_url: str) -> list[str]:
+        """Обходит вложенные карты без ограничения глубиной вызовов. Повторные ссылки пропускает."""
+        client = self.client or AsyncCrawler()
+        host = urlsplit(sitemap_url).hostname
+        pending = deque([urldefrag(sitemap_url).url])
+        seen, pages = set(), {}
+        self.errors = {}
+        try:
+            while pending:
+                address = pending.popleft()
+                if address in seen:
+                    continue
+                seen.add(address)
+                try:
+                    response = await client._download(address, follow_redirects=False)
+                    index, links = await asyncio.to_thread(self._parse, response.text)
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, ElementTree.ParseError) as error:
+                    self.errors[address] = str(error) or type(error).__name__
+                    logger.warning('Не удалось прочитать карту %s: %s', address, error)
+                    continue
+                for link in links:
+                    url = HTMLParser._absolute_http_url(link, address)
+                    if not url or (self.same_domain_only and urlsplit(url).hostname != host):
+                        continue
+                    url = urldefrag(url).url
+                    if index:
+                        pending.append(url)
+                    else:
+                        pages[url] = None
+            return list(pages)
+        finally:
+            if self.client is None:
+                await client.close()
+
+
+class CrawlerStats:
+    """Считает страницы один раз, а ответы сервера учитывает при каждой попытке."""
+
+    def __init__(self):
+        """Запускает секундомер и готовит пустые счётчики для нового обхода."""
+        self.started = perf_counter()
+        self.finished = None
+        self.codes = Counter()
+        self.network_failures = 0
+        self.domains = Counter()
+        self.pages = {}
+
+    def get_stats(self):
+        """Собирает итоговые числа, включая служебные запросы карт и robots.txt."""
+        seconds = (self.finished or perf_counter()) - self.started
+        ok = self.pages.get('processed', 0)
+        failed = self.pages.get('failed', 0)
+        successful_requests = sum(n for code, n in self.codes.items() if 200 <= code < 300)
+        return {**self.pages, 'total_pages': ok + failed, 'successful': ok, 'failed': failed,
+                'elapsed_seconds': seconds, 'pages_per_second': ok / seconds if seconds else 0,
+                'successful_requests': successful_requests,
+                'failed_requests': sum(self.codes.values()) - successful_requests + self.network_failures,
+                'status_codes': {str(code): n for code, n in sorted(self.codes.items())},
+                'top_domains': dict(self.domains.most_common(10))}
+
+    def export_to_json(self, filename: str):
+        """Записывает статистику отдельно от содержимого скачанных страниц."""
+        path = Path(filename)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.get_stats(), ensure_ascii=False, indent=2), encoding='utf-8')
+
+    def export_to_html_report(self, filename: str):
+        """Создаёт отчёт с диаграммами, который открывается в браузере без интернета."""
+        stats = self.get_stats()
+
+        def chart(values):
+            """Ширина полосы показывает, как часто встречалось каждое значение."""
+            peak = max(values.values(), default=1)
+            rows = ''.join(f'<tr><th>{escape(key)}</th><td><meter max="{peak}" value="{n}"></meter></td>'
+                           f'<td>{n}</td></tr>' for key, n in values.items())
+            return f'<table>{rows}</table>' if rows else '<p>Нет данных</p>'
+
+        html = f'''<!doctype html><html lang="ru"><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1"><title>Обход сайта</title>
+        <style>body{{margin:3rem auto;padding:0 1rem;max-width:48rem;font:18px/1.6 system-ui;color:#18344c}}
+        table,meter{{width:100%}}th{{text-align:left;overflow-wrap:anywhere}}td:nth-child(2){{width:50%}}
+        td:last-child{{text-align:right}}h2{{border-top:1px solid #ddd;padding-top:1rem}}</style>
+        <h1>Обход сайта</h1><p>Страниц: {stats['total_pages']}. Успешно: {stats['successful']}.
+        Ошибок: {stats['failed']}. Запрещено: {stats.get('blocked', 0)}.</p>
+        <p>Время: {stats['elapsed_seconds']:.2f} с. Скорость: {stats['pages_per_second']:.2f} стр/с.</p>
+        <h2>Ответы HTTP</h2><p>Успешных запросов: {stats['successful_requests']}.
+        Неудачных: {stats['failed_requests']}. Включены карты, robots.txt и повторы.</p>
+        {chart(stats['status_codes'])}<h2>Сайты по числу загруженных страниц</h2>
+        {chart(stats['top_domains'])}</html>'''
+        path = Path(filename)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(html, encoding='utf-8')
+
+
+class AdvancedCrawler(AsyncCrawler):
+    """Объединяет обход по ссылкам и картам, сохранение страниц и подготовку отчётов."""
+
+    def __init__(self, start_urls=None, *, sitemap_url=None, max_pages=100, same_domain_only=True,
+                 include_patterns=None, exclude_patterns=None, output=None, rate_limit=1.0, **options):
+        """Выбирает хранилище по расширению файла. Остальные настройки передаёт обычному клиенту."""
+        if output:
+            formats = {'.json': JSONStorage, '.jsonl': JSONStorage, '.csv': CSVStorage,
+                       '.db': SQLiteStorage, '.sqlite': SQLiteStorage, '.sqlite3': SQLiteStorage}
+            factory = formats.get(Path(output).suffix.lower())
+            if not factory or 'storage' in options:
+                raise ValueError('Выберите один файл JSON, JSONL, CSV или SQLite либо передайте storage')
+            options['storage'] = factory(output)
+        options.setdefault('requests_per_second', rate_limit)
+        super().__init__(**options)
+        self.start_urls = start_urls or []
+        self.sitemap_url = sitemap_url
+        self.max_pages = max_pages
+        self.filters = dict(same_domain_only=same_domain_only, include_patterns=include_patterns,
+                            exclude_patterns=exclude_patterns)
+        self.stats = CrawlerStats()
+        self._run_lock = asyncio.Lock()
+
+    @classmethod
+    def from_config(cls, filename: str, **overrides):
+        """Читает параметры из JSON. Настройки, переданные при запуске, важнее файла."""
+        values = json.loads(Path(filename).read_text(encoding='utf-8-sig'))
+        if not isinstance(values, dict):
+            raise ValueError('В конфигурации нужен JSON-объект')
+        values.update(overrides)
+        return cls(**values)
+
+    async def _attempt(self, url, crawl_delay, attempt):
+        """Учитывает и неудачную попытку, даже если следующий запрос окажется успешным."""
+        try:
+            response = await super()._attempt(url, crawl_delay, attempt)
+        except aiohttp.ClientResponseError as error:
+            self.stats.codes[error.status] += 1
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError):
+            self.stats.network_failures += 1
+            raise
+        self.stats.codes[response.status] += 1
+        return response
+
+    def _progress(self):
+        """Оценивает остаток по известной очереди. При появлении новых ссылок оценка меняется."""
+        now = perf_counter()
+        if now < self._next_update and self._finished is None:
+            return
+        self._next_update = now + 0.25
+        state = self.queue.get_stats()
+        done = len(self.visited_urls) - state['active']
+        target = min(self._limit, done + state['queued'] + state['active'])
+        elapsed = now - self.stats.started
+        eta = f'{elapsed * (target - done) / done:.1f} с' if done else 'пока неизвестно'
+        logger.info('Прогресс %.0f%% (%d/%d) | %.2f стр/с | осталось %s | в работе: %d',
+                    100 * done / target if target else 100, done, target,
+                    state['processed'] / max(elapsed, 1e-9), eta, state['active'])
+
+    async def _monitor(self):
+        """Обновляет строку прогресса, даже когда все работники ждут ответа сервера."""
+        while True:
+            await asyncio.sleep(0.25)
+            self._progress()
+
+    async def crawl(self, start_urls=None, max_pages=None, **filters):
+        """Добавляет адреса из карты к стартовым страницам и обходит их одной очередью."""
+        async with self._run_lock:
+            self.stats = CrawlerStats()
+            self._next_update = 0
+            self._limit = self.max_pages if max_pages is None else max_pages
+            settings = {**self.filters, **filters}
+            urls = self.start_urls if start_urls is None else start_urls
+            if not isinstance(urls, list) or not (urls or self.sitemap_url):
+                raise ValueError('Укажите список start_urls или sitemap_url')
+            urls = list(urls)
+            for url in urls + ([self.sitemap_url] if self.sitemap_url else []):
+                if not isinstance(url, str) or not HTMLParser._absolute_http_url(url, ''):
+                    raise ValueError(f'Некорректный адрес: {url}')
+            if self.sitemap_url and self._limit > 0:
+                parser = SitemapParser(self, same_domain_only=settings['same_domain_only'])
+                urls.extend(await parser.fetch_sitemap(self.sitemap_url))
+                self.stats.pages['sitemap_errors'] = parser.errors
+            monitor = asyncio.create_task(self._monitor())
+            try:
+                pages = await super().crawl(urls, self._limit, **settings)
+            finally:
+                monitor.cancel()
+                await asyncio.gather(monitor, return_exceptions=True)
+            self.stats.finished = perf_counter()
+            self.stats.domains.update(urlsplit(url).hostname for url in pages)
+            self.stats.pages.update(super().get_stats())
+            self._progress()
+            return pages
+
+    def get_stats(self):
+        """Возвращает сводку последнего обхода."""
+        return self.stats.get_stats()
+
+    def export_to_json(self, filename: str):
+        """Сохраняет числа для дальнейшего анализа."""
+        self.stats.export_to_json(filename)
+
+    def export_to_html_report(self, filename: str):
+        """Сохраняет наглядный отчёт для браузера."""
+        self.stats.export_to_html_report(filename)
 
 
 class HTMLParser:
@@ -495,6 +935,7 @@ class HTMLParser:
                 soup = BeautifulSoup(html, "html.parser")
             except ParserRejectedMarkup:
                 logger.warning("Cannot parse %s: both parsers rejected the markup", url)
+                result["parse_errors"] = ["Оба парсера отклонили разметку"]
                 return result
 
         # Если не удалось прочитать, например, таблицу, текст и ссылки не пропадут.
@@ -511,6 +952,7 @@ class HTMLParser:
             try:
                 result[field] = extract()
             except (TypeError, ValueError, AttributeError) as error:
+                result.setdefault("parse_errors", []).append(f"{field}: {error}")
                 logger.warning("Cannot extract %s from %s: %s", field, url, type(error).__name__)
         result["title"] = result["metadata"]["title"]
         return result

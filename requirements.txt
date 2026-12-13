@@ -1,5 +1,6 @@
 aiohttp
 aiofiles
+aiosqlite
 beautifulsoup4
 lxml
 protego>=0.5,<1
